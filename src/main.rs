@@ -1,5 +1,3 @@
-// Copyright (c) 2026 mang0
-// Licensed under the MIT License. See LICENSE file in the project root.
 mod gamepad;
 mod layout;
 mod protocol;
@@ -9,12 +7,10 @@ mod ui;
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use protocol::DroidPadMessage;
-use state::{AppState, GaugeBinding, Mapping};
+use state::{quat_conj, quat_mul, quat_to_euler, AppState, Mapping};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 use ui::DroidPadApp;
@@ -22,7 +18,7 @@ use ui::DroidPadApp;
 pub struct Shared {
     pub state: Mutex<AppState>,
     pub gamepad: Mutex<gamepad::VirtualGamepad>,
-    pub tx_out: broadcast::Sender<String>,
+    pub ws_tx: tokio::sync::broadcast::Sender<String>,
 }
 
 fn main() -> Result<()> {
@@ -38,12 +34,12 @@ fn main() -> Result<()> {
     let gamepad = gamepad::VirtualGamepad::new()?;
     app_state.xinput_ok = true;
 
-    let (tx_out, _) = broadcast::channel::<String>(64);
+    let (ws_tx, _) = tokio::sync::broadcast::channel(16);
 
     let shared = Arc::new(Shared {
         state: Mutex::new(app_state),
         gamepad: Mutex::new(gamepad),
-        tx_out,
+        ws_tx,
     });
 
     let shared_ws = shared.clone();
@@ -55,9 +51,6 @@ fn main() -> Result<()> {
             }
         });
     });
-
-    let shared_fg = shared.clone();
-    std::thread::spawn(move || fg_poller_loop(shared_fg));
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -74,92 +67,6 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("UI başlatılamadı: {}", e))?;
 
     Ok(())
-}
-
-fn fg_poller_loop(shared: Arc<Shared>) {
-    loop {
-        std::thread::sleep(Duration::from_millis(150));
-
-        let (enabled, base_url, bindings) = {
-            let st = shared.state.lock().unwrap();
-            (
-                st.fg_enabled,
-                st.fg_url.trim_end_matches('/').to_string(),
-                st.gauge_bindings.clone(),
-            )
-        };
-
-        if !enabled {
-            continue;
-        }
-
-        let mut status = String::from("OK");
-
-        for (gauge_id, binding) in bindings {
-            let val = if binding.manual {
-                binding.manual_value
-            } else {
-                match fetch_fg_property(&base_url, &binding.property) {
-                    Ok(raw) => raw * binding.factor,
-                    Err(e) => {
-                        status = format!("{}: {}", gauge_id, e);
-                        continue;
-                    }
-                }
-            };
-
-            {
-                let mut st = shared.state.lock().unwrap();
-                st.live
-                    .insert(gauge_id.clone(), state::LiveValue::Gauge { value: val });
-            }
-
-            let send_val = if binding.send_normalized {
-                let span = (binding.max - binding.min).max(1e-6);
-                ((val - binding.min) / span * 100.0).clamp(0.0, 100.0)
-            } else {
-                val
-            };
-
-            let msg = serde_json::json!({
-                "id": gauge_id,
-                "type": "GAUGE",
-                "value": send_val
-            })
-            .to_string();
-
-            let _ = shared.tx_out.send(msg);
-        }
-
-        shared.state.lock().unwrap().fg_status = status;
-    }
-}
-
-fn fetch_fg_property(base_url: &str, property: &str) -> std::result::Result<f32, String> {
-    let path = property.trim_start_matches('/');
-    let url = format!("{}/json/{}", base_url, path);
-
-    let resp = ureq::get(&url)
-        .timeout(Duration::from_millis(250))
-        .call()
-        .map_err(|e| e.to_string())?;
-
-    let text = resp.into_string().map_err(|e| e.to_string())?;
-
-    if let Ok(v) = text.trim().parse::<f32>() {
-        return Ok(v);
-    }
-
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-        if let Some(n) = json.get("value").and_then(|v| v.as_f64()) {
-            return Ok(n as f32);
-        }
-        if let Some(n) = json.as_f64() {
-            return Ok(n as f32);
-        }
-    }
-
-    Err(format!("Sayısal değer yok: {}", text))
 }
 
 async fn run_ws_server(shared: Arc<Shared>) -> Result<()> {
@@ -190,18 +97,18 @@ async fn handle_connection(
     shared.state.lock().unwrap().connected_peers.push(peer);
 
     let (mut write, mut read) = ws_stream.split();
-    let mut rx_out = shared.tx_out.subscribe();
+    let mut ws_rx = shared.ws_tx.subscribe();
 
     loop {
         tokio::select! {
-            incoming = read.next() => {
-                let Some(msg) = incoming else { break; };
-                let msg = match msg {
-                    Ok(m) => m,
-                    Err(e) => {
+            msg_opt = read.next() => {
+                let msg = match msg_opt {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => {
                         warn!("WS okuma hatası ({}): {}", peer, e);
                         break;
                     }
+                    None => break,
                 };
 
                 match msg {
@@ -211,10 +118,23 @@ async fn handle_connection(
                                 let mut st = shared.state.lock().unwrap();
                                 st.update_live(&parsed);
 
+                                if parsed.is_logged() {
+                                    st.push_message(text.clone());
+                                }
                                 if parsed.is_sensor() {
                                     tracing::debug!("Sensör: {:?}", parsed);
-                                } else {
-                                    st.push_message(text.clone());
+                                }
+                                if let DroidPadMessage::LAYOUT { layout } = &parsed {
+                                    match serde_json::from_value::<layout::ControlPadLayout>(layout.clone()) {
+                                        Ok(parsed_layout) => {
+                                            st.layout = Some(parsed_layout);
+                                            st.highlighted = None;
+                                            info!("Layout telefondan alındı");
+                                        }
+                                        Err(e) => warn!("LAYOUT parse hatası: {}", e),
+                                    }
+                                }
+                                if parsed.needs_dispatch() {
                                     let mut gp = shared.gamepad.lock().unwrap();
                                     dispatch(&parsed, &st, &mut gp);
                                 }
@@ -231,9 +151,13 @@ async fn handle_connection(
                     _ => {}
                 }
             }
-            out = rx_out.recv() => {
-                if let Ok(text) = out {
-                    let _ = write.send(Message::Text(text)).await;
+            cmd_res = ws_rx.recv() => {
+                match cmd_res {
+                    Ok(cmd) => {
+                        let _ = write.send(Message::Text(cmd.into())).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -287,12 +211,14 @@ fn dispatch(msg: &DroidPadMessage, state: &AppState, gp: &mut gamepad::VirtualGa
         DroidPadMessage::GAUGE { id, value } => {
             match state.get_mapping(id) {
                 Mapping::Axis { code } => {
-                    let normalized = (*value / crate::layout::DEFAULT_GAUGE_MAX).clamp(0.0, 1.0);
+                    let normalized =
+                        (*value / crate::layout::DEFAULT_GAUGE_MAX).clamp(0.0, 1.0);
                     let raw = (normalized * 32767.0).round() as i32;
                     let _ = gp.emit_axis_code(&code, raw);
                 }
                 Mapping::BipolarAxis { code } => {
-                    let normalized = (*value / crate::layout::DEFAULT_GAUGE_MAX).clamp(0.0, 1.0);
+                    let normalized =
+                        (*value / crate::layout::DEFAULT_GAUGE_MAX).clamp(0.0, 1.0);
                     let raw = ((normalized * 2.0 - 1.0) * 32767.0).round() as i32;
                     let _ = gp.emit_axis_code(&code, raw);
                 }
@@ -303,10 +229,10 @@ fn dispatch(msg: &DroidPadMessage, state: &AppState, gp: &mut gamepad::VirtualGa
             if let Mapping::Hat { x, y } = state.get_mapping(id) {
                 let pressed = matches!(ds, protocol::DpadState::PRESS | protocol::DpadState::CLICK);
                 let (code, val) = match button {
-                    protocol::DpadButton::LEFT => (x, if pressed { -1 } else { 0 }),
+                    protocol::DpadButton::LEFT  => (x, if pressed { -1 } else { 0 }),
                     protocol::DpadButton::RIGHT => (x, if pressed { 1 } else { 0 }),
-                    protocol::DpadButton::UP => (y, if pressed { -1 } else { 0 }),
-                    protocol::DpadButton::DOWN => (y, if pressed { 1 } else { 0 }),
+                    protocol::DpadButton::UP    => (y, if pressed { -1 } else { 0 }),
+                    protocol::DpadButton::DOWN  => (y, if pressed { 1 } else { 0 }),
                 };
                 let _ = gp.emit_axis_code(&code, val);
             }
@@ -315,6 +241,37 @@ fn dispatch(msg: &DroidPadMessage, state: &AppState, gp: &mut gamepad::VirtualGa
             if let Mapping::Axis { code } = state.get_mapping(id) {
                 let normalized = (*angle / 180.0).clamp(-1.0, 1.0);
                 let _ = gp.emit_axis_code(&code, scale_axis(normalized));
+            }
+        }
+        DroidPadMessage::ROTATION_VECTOR { x, y, z, w } => {
+            let neutral = state.neutral_quat;
+            let relative = quat_mul(quat_conj(neutral), (*x, *y, *z, *w));
+            let (azimuth, pitch, roll) =
+                quat_to_euler(relative.0, relative.1, relative.2, relative.3);
+
+            if let Mapping::Orientation {
+                pitch_axis,
+                roll_axis,
+                yaw_axis,
+                sensitivity,
+                deadzone,
+                invert_pitch,
+                invert_roll,
+                invert_yaw,
+            } = state.get_mapping("@ORIENTATION")
+            {
+                let emit = |val: f32, axis: &str, invert: bool, gp: &mut gamepad::VirtualGamepad| {
+                    if axis.is_empty() {
+                        return;
+                    }
+                    let v = if val.abs() < deadzone { 0.0 } else { val };
+                    let v = if invert { -v } else { v };
+                    let n = (v * sensitivity).clamp(-1.0, 1.0);
+                    let _ = gp.emit_axis_code(axis, (n * 32767.0).round() as i32);
+                };
+                emit(pitch, &pitch_axis, invert_pitch, gp);
+                emit(roll, &roll_axis, invert_roll, gp);
+                emit(azimuth, &yaw_axis, invert_yaw, gp);
             }
         }
         DroidPadMessage::LOG { message } => info!("DroidPad LOG: {}", message),

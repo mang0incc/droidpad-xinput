@@ -1,5 +1,3 @@
-// Copyright (c) 2026 mang0
-// Licensed under the MIT License. See LICENSE file in the project root.
 use crate::layout::{ControlPadItem, ControlPadLayout};
 use crate::protocol::{ButtonState, DpadButton, DpadState, DroidPadMessage};
 use serde::{Deserialize, Serialize};
@@ -17,22 +15,31 @@ pub enum Mapping {
     BipolarAxis { code: String },
     AxisPair { x: String, y: String },
     Hat { x: String, y: String },
+    Orientation {
+        pitch_axis: String,
+        roll_axis: String,
+        yaw_axis: String,
+        sensitivity: f32,
+        deadzone: f32,
+        invert_pitch: bool,
+        invert_roll: bool,
+        invert_yaw: bool,
+    },
 }
 
-#[derive(Debug, Clone, Default)]
-pub enum LiveValue {
-    #[default]
-    Unknown,
-    Joystick { x: f32, y: f32 },
-    Button { state: String },
-    Switch { state: bool },
-    Slider { value: f32 },
-    Gauge { value: f32 },
-    SteeringWheel { angle: f32 },
-    Dpad { pressed: Option<String> },
-    Gyro { x: f32, y: f32, z: f32 },
-    Accel { x: f32, y: f32, z: f32 },
-    Mag { x: f32, y: f32, z: f32 },
+impl Mapping {
+    pub fn default_orientation() -> Self {
+        Mapping::Orientation {
+            pitch_axis: String::new(),
+            roll_axis: String::new(),
+            yaw_axis: String::new(),
+            sensitivity: 2.0,
+            deadzone: 0.02,
+            invert_pitch: false,
+            invert_roll: false,
+            invert_yaw: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,17 +58,34 @@ pub struct GaugeBinding {
 impl Default for GaugeBinding {
     fn default() -> Self {
         Self {
-            property: "/instrumentation/airspeed-indicator/indicated-speed-kt".into(),
-            factor: 0.514444,
+            property: String::new(),
+            factor: 1.0,
             min: 0.0,
             max: 100.0,
-            unit: "m/s".into(),
-            label: "IAS".into(),
+            unit: String::new(),
+            label: String::new(),
             manual: false,
             manual_value: 0.0,
             send_normalized: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum LiveValue {
+    #[default]
+    Unknown,
+    Joystick { x: f32, y: f32 },
+    Button { state: String },
+    Switch { state: bool },
+    Slider { value: f32 },
+    Gauge { value: f32 },
+    SteeringWheel { angle: f32 },
+    Dpad { pressed: Option<String> },
+    Gyro { x: f32, y: f32, z: f32 },
+    Accel { x: f32, y: f32, z: f32 },
+    Mag { x: f32, y: f32, z: f32 },
+    Orientation { azimuth: f32, pitch: f32, roll: f32 },
 }
 
 pub struct AppState {
@@ -73,47 +97,16 @@ pub struct AppState {
     pub xinput_ok: bool,
     pub config_path: PathBuf,
     pub highlighted: Option<String>,
-
+    pub neutral_quat: (f32, f32, f32, f32),
+    pub last_quat: (f32, f32, f32, f32),
+    pub gauge_bindings: HashMap<String, GaugeBinding>,
     pub fg_enabled: bool,
     pub fg_url: String,
-    pub gauge_bindings: HashMap<String, GaugeBinding>,
     pub fg_status: String,
 }
 
 impl AppState {
     pub fn new(config_path: PathBuf) -> Self {
-        let mut gauge_bindings = HashMap::new();
-
-        gauge_bindings.insert(
-            "gauge1".into(),
-            GaugeBinding {
-                property: "/instrumentation/airspeed-indicator/indicated-speed-kt".into(),
-                factor: 0.514444,
-                min: 0.0,
-                max: 100.0,
-                unit: "m/s".into(),
-                label: "IAS".into(),
-                manual: false,
-                manual_value: 0.0,
-                send_normalized: false,
-            },
-        );
-
-        gauge_bindings.insert(
-            "gauge2".into(),
-            GaugeBinding {
-                property: "/instrumentation/vertical-speed-indicator/indicated-speed-fpm".into(),
-                factor: 0.00508,
-                min: -20.0,
-                max: 20.0,
-                unit: "m/s".into(),
-                label: "VS".into(),
-                manual: false,
-                manual_value: 0.0,
-                send_normalized: false,
-            },
-        );
-
         Self {
             layout: None,
             live: HashMap::new(),
@@ -123,10 +116,12 @@ impl AppState {
             xinput_ok: false,
             config_path,
             highlighted: None,
+            neutral_quat: (0.0, 0.0, 0.0, 1.0),
+            last_quat: (0.0, 0.0, 0.0, 1.0),
+            gauge_bindings: HashMap::new(),
             fg_enabled: false,
-            fg_url: "http://localhost:18080".into(),
-            gauge_bindings,
-            fg_status: "Kapalı".into(),
+            fg_url: "http://localhost:18080".to_string(),
+            fg_status: "Kapalı".to_string(),
         }
     }
 
@@ -142,10 +137,20 @@ impl AppState {
             .find(|i| i.item_identifier == id)
     }
 
+    fn gauge_bindings_path(&self) -> PathBuf {
+        self.config_path.with_file_name("gauge_bindings.json")
+    }
+
     pub fn load_mappings(&mut self) {
         if let Ok(content) = std::fs::read_to_string(&self.config_path) {
             if let Ok(loaded) = serde_json::from_str::<HashMap<String, Mapping>>(&content) {
                 self.mappings = loaded;
+            }
+        }
+        let gb_path = self.gauge_bindings_path();
+        if let Ok(content) = std::fs::read_to_string(&gb_path) {
+            if let Ok(loaded) = serde_json::from_str::<HashMap<String, GaugeBinding>>(&content) {
+                self.gauge_bindings = loaded;
             }
         }
     }
@@ -156,6 +161,10 @@ impl AppState {
         }
         if let Ok(content) = serde_json::to_string_pretty(&self.mappings) {
             let _ = std::fs::write(&self.config_path, content);
+        }
+        let gb_path = self.gauge_bindings_path();
+        if let Ok(content) = serde_json::to_string_pretty(&self.gauge_bindings) {
+            let _ = std::fs::write(&gb_path, content);
         }
     }
 
@@ -212,7 +221,44 @@ impl AppState {
             DroidPadMessage::MAGNETOMETER { x, y, z } => {
                 self.live.insert("@MAGNETOMETER".into(), LiveValue::Mag { x: *x, y: *y, z: *z });
             }
+            DroidPadMessage::ROTATION_VECTOR { x, y, z, w } => {
+                self.last_quat = (*x, *y, *z, *w);
+                let (az, p, r) = quat_to_euler(*x, *y, *z, *w);
+                self.live.insert(
+                    "@ORIENTATION".into(),
+                    LiveValue::Orientation { azimuth: az, pitch: p, roll: r },
+                );
+            }
             _ => {}
         }
     }
+}
+
+pub fn quat_to_euler(x: f32, y: f32, z: f32, w: f32) -> (f32, f32, f32) {
+    let n = (x * x + y * y + z * z + w * w).sqrt();
+    let (x, y, z, w) = if n > 1e-6 {
+        (x / n, y / n, z / n, w / n)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+
+    let azimuth = (2.0 * (x * y - w * z)).atan2(1.0 - 2.0 * (x * x + z * z));
+    let pitch = (-2.0 * (y * z + w * x)).clamp(-1.0, 1.0).asin();
+    let roll = (-2.0 * (x * z - w * y)).atan2(1.0 - 2.0 * (x * x + y * y));
+    (azimuth, pitch, roll)
+}
+
+pub fn quat_mul(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let (ax, ay, az, aw) = a;
+    let (bx, by, bz, bw) = b;
+    (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+}
+
+pub fn quat_conj(q: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    (-q.0, -q.1, -q.2, q.3)
 }

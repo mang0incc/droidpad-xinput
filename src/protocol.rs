@@ -1,5 +1,3 @@
-// Copyright (c) 2026 mang0
-// Licensed under the MIT License. See LICENSE file in the project root.
 #![allow(non_camel_case_types)]
 #![allow(dead_code)]
 
@@ -20,6 +18,9 @@ pub enum DroidPadMessage {
     GYROSCOPE { x: f32, y: f32, z: f32 },
     ACCELEROMETER { x: f32, y: f32, z: f32 },
     MAGNETOMETER { x: f32, y: f32, z: f32 },
+    ROTATION_VECTOR { x: f32, y: f32, z: f32, w: f32 },
+    LAYOUT { layout: serde_json::Value },
+    REQUEST_LAYOUT,
     #[serde(other)]
     Unknown,
 }
@@ -31,7 +32,28 @@ impl DroidPadMessage {
             DroidPadMessage::GYROSCOPE { .. }
                 | DroidPadMessage::ACCELEROMETER { .. }
                 | DroidPadMessage::MAGNETOMETER { .. }
+                | DroidPadMessage::ROTATION_VECTOR { .. }
         )
+    }
+
+    pub fn is_logged(&self) -> bool {
+        if matches!(
+            self,
+            DroidPadMessage::LAYOUT { .. } | DroidPadMessage::REQUEST_LAYOUT
+        ) {
+            return false;
+        }
+        !self.is_sensor()
+    }
+
+    pub fn needs_dispatch(&self) -> bool {
+        if matches!(
+            self,
+            DroidPadMessage::LAYOUT { .. } | DroidPadMessage::REQUEST_LAYOUT
+        ) {
+            return false;
+        }
+        !self.is_sensor() || matches!(self, DroidPadMessage::ROTATION_VECTOR { .. })
     }
 }
 

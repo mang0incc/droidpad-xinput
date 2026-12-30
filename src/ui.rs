@@ -34,7 +34,14 @@ impl DroidPadApp {
                 })
             {
                 Ok(layout) => {
+                    let gauge_ids: std::collections::HashSet<String> = layout
+                        .controlPadItems
+                        .iter()
+                        .filter(|i| i.item_type == "GAUGE")
+                        .map(|i| i.item_identifier.clone())
+                        .collect();
                     let mut state = self.shared.state.lock().unwrap();
+                    state.gauge_bindings.retain(|k, _| gauge_ids.contains(k));
                     state.layout = Some(layout);
                     state.live.clear();
                     state.highlighted = None;
@@ -156,10 +163,7 @@ impl DroidPadApp {
         let mut changed_bindings = false;
         let mut manual_messages: Vec<String> = Vec::new();
 
-        let mut ids: Vec<String> = bindings.keys().cloned().collect();
-        ids.sort();
-
-        let layout_ids: Vec<String> = {
+        let mut ids: Vec<String> = {
             let st = self.shared.state.lock().unwrap();
             st.layout
                 .as_ref()
@@ -172,11 +176,7 @@ impl DroidPadApp {
                 })
                 .unwrap_or_default()
         };
-        for id in layout_ids {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
+        ids.sort();
 
         let presets = gauge_presets();
 
@@ -188,8 +188,9 @@ impl DroidPadApp {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(id);
-                    ui.checkbox(&mut binding.manual, "Manuel");
-                    changed_bindings = true;
+                    if ui.checkbox(&mut binding.manual, "Manuel").changed() {
+                        changed_bindings = true;
+                    }
                 });
 
                 let current_label = presets
@@ -302,10 +303,15 @@ impl DroidPadApp {
                         {
                             changed_bindings = true;
                         }
-                        ui.checkbox(
-                            &mut binding.send_normalized,
-                            "Telefona 0-100 normalize gönder",
-                        );
+                        if ui
+                            .checkbox(
+                                &mut binding.send_normalized,
+                                "Telefona 0-100 normalize gönder",
+                            )
+                            .changed()
+                        {
+                            changed_bindings = true;
+                        }
                     });
                 }
             });
@@ -315,15 +321,14 @@ impl DroidPadApp {
             let mut st = self.shared.state.lock().unwrap();
             st.fg_enabled = enabled;
             st.fg_url = url;
+            st.gauge_bindings = bindings;
             if changed_bindings {
-                st.gauge_bindings = bindings;
-            } else {
-                st.gauge_bindings = bindings;
+                st.save_mappings();
             }
         }
 
         for msg in manual_messages {
-            let _ = self.shared.tx_out.send(msg);
+            let _ = self.shared.ws_tx.send(msg);
         }
     }
 
@@ -371,44 +376,47 @@ impl DroidPadApp {
         });
         ui.separator();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (idx, item) in items.iter().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(&item.item_type);
-                        ui.label(format!("#{} (satır {})", item.control_pad_id, idx));
-                    });
-                    ui.monospace(&item.item_identifier);
-
-                    let live = live_values.get(&item.item_identifier);
-                    ui.label(format_live(live));
-
-                    let current = current_mappings
-                        .get(&item.item_identifier)
-                        .cloned()
-                        .unwrap_or_default();
-                    let options = mapping_options_for_type(&item.item_type);
-
-                    let mut selected = current.clone();
-                    egui::ComboBox::from_id_salt((idx, &item.item_identifier))
-                        .selected_text(mapping_to_label(&current))
-                        .show_ui(ui, |ui| {
-                            for (opt_label, opt_mapping) in &options {
-                                if ui
-                                    .selectable_label(selected == *opt_mapping, *opt_label)
-                                    .clicked()
-                                {
-                                    selected = opt_mapping.clone();
-                                }
-                            }
-                        });
-
-                    if selected != current {
-                        new_mappings.push((item.item_identifier.clone(), selected));
-                    }
+        for (idx, item) in items.iter().enumerate() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(&item.item_type);
+                    ui.label(format!("#{} (satır {})", item.control_pad_id, idx));
                 });
-            }
-        });
+                ui.monospace(&item.item_identifier);
+
+                let live = live_values.get(&item.item_identifier);
+                ui.label(format_live(live));
+
+                if item.item_type == "GAUGE" {
+                    ui.label("FlightGear panelinden ayarlanır");
+                    return;
+                }
+
+                let current = current_mappings
+                    .get(&item.item_identifier)
+                    .cloned()
+                    .unwrap_or_default();
+                let options = mapping_options_for_type(&item.item_type);
+
+                let mut selected = current.clone();
+                egui::ComboBox::from_id_salt((idx, &item.item_identifier))
+                    .selected_text(mapping_to_label(&current))
+                    .show_ui(ui, |ui| {
+                        for (opt_label, opt_mapping) in &options {
+                            if ui
+                                .selectable_label(selected == *opt_mapping, *opt_label)
+                                .clicked()
+                            {
+                                selected = opt_mapping.clone();
+                            }
+                        }
+                    });
+
+                if selected != current {
+                    new_mappings.push((item.item_identifier.clone(), selected));
+                }
+            });
+        }
 
         if !new_mappings.is_empty() {
             let mut state = self.shared.state.lock().unwrap();
@@ -426,6 +434,9 @@ impl eframe::App for DroidPadApp {
             ui.horizontal(|ui| {
                 if ui.button("📂 Layout Aç").clicked() {
                     self.open_layout();
+                }
+                if ui.button("Telefondan Layout Çek(deneysel)").clicked() {
+                    let _ = self.shared.ws_tx.send(r#"{"type":"REQUEST_LAYOUT"}"#.to_string());
                 }
                 if ui.button("💾 Mapping Kaydet").clicked() {
                     self.shared.state.lock().unwrap().save_mappings();
@@ -449,15 +460,19 @@ impl eframe::App for DroidPadApp {
         });
 
         egui::SidePanel::right("right").min_width(340.0).show(ctx, |ui| {
-            egui::CollapsingHeader::new("FlightGear Göstergeleri")
-                .default_open(true)
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.show_fg_panel(ui);
+                    egui::CollapsingHeader::new("FlightGear Göstergeleri")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            self.show_fg_panel(ui);
+                        });
+                    ui.separator();
+                    ui.heading("Widgetlar ve Eşlemeler");
+                    ui.separator();
+                    self.show_mapping_panel(ui);
                 });
-            ui.separator();
-            ui.heading("Widgetlar ve Eşlemeler");
-            ui.separator();
-            self.show_mapping_panel(ui);
         });
 
         egui::TopBottomPanel::bottom("log")
@@ -1164,6 +1179,7 @@ fn mapping_to_label(m: &Mapping) -> String {
         Mapping::BipolarAxis { code } => format!("Bipolar: {}", friendly_axis(code)),
         Mapping::AxisPair { x, y } => format!("Kol: {} / {}", friendly_axis(x), friendly_axis(y)),
         Mapping::Hat { .. } => "D-Pad".to_string(),
+        Mapping::Orientation { .. } => "Yönelim (özel panel)".to_string(),
     }
 }
 
